@@ -9,7 +9,7 @@ base64 = "0.23.1"
 chrono = "0.4.45"
 clap = { version = "4.6.7", features = ["derive"] }
 crossterm = "0.29.0"
-flate2 = "1.1.10"
+flate2 = { version = "1.1.10", features = ["zlib-rs"] }
 fontdue = "0.9.4"
 libc = "0.2.190"
 png = "0.18.1"

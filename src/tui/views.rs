@@ -136,6 +136,7 @@ pub fn draw(app: &mut App, buf: &mut Buffer) {
     app.chart_rects.clear();
     app.img_reqs.clear();
     app.frame += 1;
+    app.sync_series();
     let area = buf.area;
     fill(buf, area, t::BG);
     if area.width < 60 || area.height < 16 {
@@ -311,13 +312,7 @@ fn footer(app: &mut App, buf: &mut Buffer, r: Rect) {
 }
 
 fn chart_point(app: &App, ts: i64) -> Option<crate::store::Point> {
-    let step = app.series.step.max(1);
-    app.series
-        .pts
-        .iter()
-        .filter(|p| (p.ts - ts).abs() <= step * 2)
-        .min_by_key(|p| (p.ts + step / 2 - ts).abs())
-        .cloned()
+    app.series.near(ts).cloned()
 }
 
 // ---------------------------------------------------------------- chart panel
@@ -369,10 +364,11 @@ fn layer_neg(metric: usize, color: Rgb, name: &'static str) -> (Layer, &'static 
 fn chart_panel(app: &mut App, buf: &mut Buffer, r: Rect, cfg: ChartCfg) {
     let (t0, t1) = app.window();
     let hover = app.hover_ts.filter(|ts| *ts >= t0 && *ts <= t1);
+    let series = app.series.clone();
     let mut spec = ChartSpec {
         layers: cfg.layers.iter().map(|l| l.0.clone()).collect(),
         stack: cfg.stack,
-        series: app.series.clone(),
+        series: series.clone(),
         t0,
         t1,
         cursor: hover,
@@ -380,19 +376,56 @@ fn chart_panel(app: &mut App, buf: &mut Buffer, r: Rect, cfg: ChartCfg) {
         ymax: 1.0,
         live: app.pan == 0,
     };
-    spec.auto_ymax(if app.fixed_scale { cfg.fixed } else { None });
-    let in_win: Vec<&crate::store::Point> =
-        app.series.pts.iter().filter(|p| p.ts >= t0 && p.ts <= t1).collect();
-    if cfg.zoom_y {
-        let mi = cfg.layers[0].0.metric;
-        let lo = in_win.iter().map(|p| p.avg[mi]).fold(f64::MAX, f64::min);
-        let hi = in_win.iter().map(|p| p.max[mi]).fold(f64::MIN, f64::max);
-        if lo <= hi {
-            let pad = ((hi - lo) * 0.15).max(hi.abs() * 0.0005).max(1.0);
-            spec.ymin = (lo - pad).max(0.0);
-            spec.ymax = hi + pad;
+    let (a, b) = (series.pts.partition_point(|p| p.ts < t0), series.pts.partition_point(|p| p.ts <= t1));
+    let in_win = &series.pts[a..b.max(a)];
+    // y range and the idle stats text only change with the data or the window
+    let fixed = if app.fixed_scale { cfg.fixed } else { None };
+    let layers: Vec<(usize, bool)> = cfg.layers.iter().map(|l| (l.0.metric, l.0.neg)).collect();
+    let memo = hash_of((series.version, t0, t1, fixed.map(f64::to_bits), cfg.zoom_y, cfg.stack, cfg.stat, layers));
+    let (ymin, ymax, idle_right) = match app.chart_memo.get(cfg.key) {
+        Some((k, v)) if *k == memo => v.clone(),
+        _ => {
+            spec.auto_ymax(fixed);
+            if cfg.zoom_y {
+                let mi = cfg.layers[0].0.metric;
+                let lo = in_win.iter().map(|p| p.avg[mi]).fold(f64::MAX, f64::min);
+                let hi = in_win.iter().map(|p| p.max[mi]).fold(f64::MIN, f64::max);
+                if lo <= hi {
+                    let pad = ((hi - lo) * 0.15).max(hi.abs() * 0.0005).max(1.0);
+                    spec.ymin = (lo - pad).max(0.0);
+                    spec.ymax = hi + pad;
+                }
+            }
+            let right = if let Some(mi) = cfg.stat {
+                let avg = in_win.iter().map(|p| p.avg[mi]).sum::<f64>() / in_win.len().max(1) as f64;
+                let pk = in_win.iter().max_by(|a, b| a.max[mi].total_cmp(&b.max[mi]));
+                match pk {
+                    Some(p) => format!(
+                        "avg {} ▸ peak {} @{} ",
+                        fmt_m(mi, avg),
+                        fmt_m(mi, p.max[mi]),
+                        fmt_ts_short(p.ts, t1 - t0)
+                    ),
+                    None => "no data ".into(),
+                }
+            } else {
+                let parts: Vec<String> = cfg
+                    .layers
+                    .iter()
+                    .map(|(l, _)| {
+                        let pk = in_win.iter().map(|p| p.max[l.metric]).fold(0.0, f64::max);
+                        format!("{}{}", if l.neg { "▼" } else { "▲" }, fmt_m(l.metric, pk))
+                    })
+                    .collect();
+                format!("peak {} ", parts.join(" "))
+            };
+            let v = (spec.ymin, spec.ymax, right);
+            app.chart_memo.insert(cfg.key, (memo, v.clone()));
+            v
         }
-    }
+    };
+    spec.ymin = ymin;
+    spec.ymax = ymax;
 
     let hover_pt = hover.and_then(|ts| spec.value_at(ts).cloned());
     let headline = match (&hover_pt, &cfg.headline) {
@@ -439,28 +472,8 @@ fn chart_panel(app: &mut App, buf: &mut Buffer, r: Rect, cfg: ChartCfg) {
     }
     let right = if let Some(p) = &hover_pt {
         format!("◆ {} ", fmt_ts(p.ts, app.span() > 86400))
-    } else if let Some(mi) = cfg.stat {
-        let avg = in_win.iter().map(|p| p.avg[mi]).sum::<f64>() / in_win.len().max(1) as f64;
-        let pk = in_win.iter().max_by(|a, b| a.max[mi].total_cmp(&b.max[mi]));
-        match pk {
-            Some(p) => format!(
-                "avg {} ▸ peak {} @{} ",
-                fmt_m(mi, avg),
-                fmt_m(mi, p.max[mi]),
-                fmt_ts_short(p.ts, app.span())
-            ),
-            None => "no data ".into(),
-        }
     } else {
-        let parts: Vec<String> = cfg
-            .layers
-            .iter()
-            .map(|(l, _)| {
-                let pk = in_win.iter().map(|p| p.max[l.metric]).fold(0.0, f64::max);
-                format!("{}{}", if l.neg { "▼" } else { "▲" }, fmt_m(l.metric, pk))
-            })
-            .collect();
-        format!("peak {} ", parts.join(" "))
+        idle_right
     };
     if x + right.chars().count() as u16 + 1 < inner.right() {
         put_r(buf, inner.right(), inner.y, &right, t::sp(if hover_pt.is_some() { t::YELLOW } else { t::MUTED }));
@@ -559,14 +572,22 @@ fn heat_panel(app: &mut App, buf: &mut Buffer, r: Rect, key: &'static str, secs:
     if x + 2 + txt.len() as u16 <= inner.right() {
         put_r(buf, inner.right(), ly, &txt, t::sp(t::MUTED));
     }
-    let start = app.cores.len() - avail;
-    let mut rows: Vec<Vec<f32>> = app.cores.iter().skip(start).cloned().collect();
-    // pad on the left so time flows right-to-left at a fixed rate
-    if rows.len() < secs {
-        let pad = vec![vec![0.0f32; n]; secs - rows.len()];
-        rows = pad.into_iter().chain(rows).collect();
-    }
-    let rows = Arc::new(rows);
+    let memo = hash_of((app.seq, secs, n));
+    let rows = match app.heat_memo.get(key) {
+        Some((k, rows)) if *k == memo => rows.clone(),
+        _ => {
+            let start = app.cores.len() - avail;
+            let mut rows: Vec<Vec<f32>> = app.cores.iter().skip(start).cloned().collect();
+            // pad on the left so time flows right-to-left at a fixed rate
+            if rows.len() < secs {
+                let pad = vec![vec![0.0f32; n]; secs - rows.len()];
+                rows = pad.into_iter().chain(rows).collect();
+            }
+            let rows = Arc::new(rows);
+            app.heat_memo.insert(key, (memo, rows.clone()));
+            rows
+        }
+    };
     if app.gfx.kitty {
         let hash = hash_of((key, app.live.back().map(|p| p.ts), plot, secs, app.cores.len()));
         app.img_reqs.push(ImgReq { key: key.to_string(), rect: plot, hash, img: Img::Heat { rows, ncores: n } });
@@ -701,12 +722,6 @@ fn overview(app: &mut App, buf: &mut Buffer, body: Rect) {
 }
 
 fn top_groups_panel(app: &mut App, buf: &mut Buffer, r: Rect, title: &str, by_cpu: bool, nav: Option<Tab>) {
-    let mut groups = app.cur.groups();
-    if by_cpu {
-        groups.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.rss.cmp(&a.rss)));
-    } else {
-        groups.sort_by(|a, b| b.rss.cmp(&a.rss));
-    }
     let inner = panel(
         buf,
         r,
@@ -720,6 +735,7 @@ fn top_groups_panel(app: &mut App, buf: &mut Buffer, r: Rect, title: &str, by_cp
     if inner.height < 2 {
         return;
     }
+    let groups = if by_cpu { &app.groups_cpu } else { &app.groups_mem };
     let w = inner.width;
     let name_w = (w as usize).saturating_sub(30).clamp(6, 24) as u16;
     let bar_w = w.saturating_sub(name_w + 22).max(4);
@@ -994,8 +1010,7 @@ fn treemap(app: &mut App, buf: &mut Buffer, r: Rect, items: &[TmItem]) {
 }
 
 fn mem_treemap(app: &mut App, buf: &mut Buffer, r: Rect) {
-    let mut groups = app.cur.groups();
-    groups.sort_by(|a, b| b.rss.cmp(&a.rss));
+    let groups = &app.groups_mem;
     let total_rss: u64 = groups.iter().map(|g| g.rss).sum();
     let inner = panel(
         buf,
@@ -1056,21 +1071,8 @@ fn net_tab(app: &mut App, buf: &mut Buffer, body: Rect) {
         }
     }
     let inner = panel(buf, bot[1], "SOCKETS", t::PURPLE, &[]);
-    let mut states: std::collections::BTreeMap<&str, usize> = Default::default();
-    for f in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        for l in std::fs::read_to_string(f).unwrap_or_default().lines().skip(1) {
-            let st = l.split_whitespace().nth(3).unwrap_or("");
-            let name = match st {
-                "01" => "ESTABLISHED",
-                "0A" => "LISTEN",
-                "06" => "TIME_WAIT",
-                "08" => "CLOSE_WAIT",
-                "02" | "03" => "SYN",
-                _ => "OTHER",
-            };
-            *states.entry(name).or_default() += 1;
-        }
-    }
+    // the sampler reads these each tick while this tab is open
+    let states = app.sockets.get_or_insert_with(crate::collect::sockets);
     let maxv = states.values().cloned().max().unwrap_or(1) as f64;
     for (i, (k, v)) in states.iter().enumerate() {
         let y = inner.y + i as u16;
@@ -1166,7 +1168,7 @@ fn fmt_delta(d: Option<i64>) -> (String, Rgb) {
 
 fn disk_explorer(app: &mut App, buf: &mut Buffer, r: Rect, tm: Rect) {
     let root = app.disk_root().unwrap_or("/").to_string();
-    let scan_info = app.disk.scans.get(&root).map(|(s, d1, d7)| (s.clone(), d1.clone(), d7.clone()));
+    let scan_info = app.disk.scans.get(&root).cloned();
     let scanning = app.disk.scanning.as_ref().map(|(_, at)| at.elapsed().as_secs());
     let spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][(app.frame as usize / 2) % 10];
     let btn = match scanning {
@@ -1180,7 +1182,7 @@ fn disk_explorer(app: &mut App, buf: &mut Buffer, r: Rect, tm: Rect) {
     if inner.height < 4 {
         return;
     }
-    let Some((scan, d1, d7)) = scan_info else {
+    let Some(scan_info) = scan_info else {
         let ti = panel(buf, tm, "MAP", t::CYAN, &[]);
         put(buf, ti.x + 1, ti.y, ti.right(), "treemap appears after the first scan", t::sp(t::MUTED));
         put(buf, inner.x + 2, inner.y + 1, inner.right(), &format!("No scan of {root} yet."), t::bold(t::sp(t::TEXT)));
@@ -1188,6 +1190,7 @@ fn disk_explorer(app: &mut App, buf: &mut Buffer, r: Rect, tm: Rect) {
         put(buf, inner.x + 2, inner.y + 3, inner.right(), "With the logger installed, a low-priority scan runs every hour.", t::sp(t::MUTED));
         return;
     };
+    let (scan, d1, d7) = &*scan_info;
     // breadcrumb
     let mut x = put(buf, inner.x + 1, inner.y, inner.right(), "⌂ ", t::sp(t::YELLOW));
     let s0 = x;
@@ -1199,7 +1202,8 @@ fn disk_explorer(app: &mut App, buf: &mut Buffer, r: Rect, tm: Rect) {
         x = put(buf, x, inner.y, inner.right(), p, t::bold(t::sp(if i + 1 == app.disk.path.len() { t::YELLOW } else { t::CYAN })));
         app.hits.push((Rect::new(s, inner.y, x - s, 1), Hit::DiskCrumb(i + 1)));
     }
-    let node = scan.tree.at(&app.disk.path).cloned().unwrap_or_default();
+    let empty = crate::scan::Node::default();
+    let node = scan.tree.at(&app.disk.path).unwrap_or(&empty);
     let info = format!(
         "{} here ▸ scanned {} of {} ▸ {} files ▸ {:.1}s ▸ {}{}",
         fmt_bytes(node.size as f64),
@@ -1226,7 +1230,7 @@ fn disk_explorer(app: &mut App, buf: &mut Buffer, r: Rect, tm: Rect) {
         d7_label.unwrap_or_else(|| "Δ7d".into())
     );
     put(buf, inner.x + 1, inner.y + 2, inner.right(), &hdr, t::sp(t::FAINT));
-    let kids = node.children.clone();
+    let kids = &node.children;
     let list_h = inner.height.saturating_sub(3) as usize;
     if app.disk.sel >= kids.len() {
         app.disk.sel = kids.len().saturating_sub(1);
@@ -1354,7 +1358,7 @@ fn proc_tab(app: &mut App, buf: &mut Buffer, body: Rect) {
             }
             app.hits.push((Rect::new(inner.x, y, inner.width, 1), Hit::GroupRow(g.name.clone())));
         }
-        group_detail(app, buf, cols[1], groups.into_iter().find(|g| Some(&g.name) == app.sel_group.as_ref()));
+        group_detail(app, buf, cols[1], groups.iter().find(|g| Some(&g.name) == app.sel_group.as_ref()).cloned());
     } else {
         let cmd_w = w.saturating_sub(7 + 10 + 16 + 7 + 6 + 8 + 5 + 2 + 9 + 9 + 12);
         let cols_def: [(&str, usize, SortKey); 11] = [
@@ -1371,14 +1375,13 @@ fn proc_tab(app: &mut App, buf: &mut Buffer, body: Rect) {
             ("COMMAND", cmd_w, SortKey::Name),
         ];
         header_row(app, buf, inner, &cols_def, &arrow);
-        let procs: Vec<crate::collect::Proc> = app.visible_procs().into_iter().cloned().collect();
-        if app.sel_pid.is_none() || !procs.iter().any(|p| Some(p.pid) == app.sel_pid) {
-            if app.sel_pid.is_none() {
-                app.sel_pid = procs.first().map(|p| p.pid);
-            }
+        let order = app.visible_procs();
+        if app.sel_pid.is_none() {
+            app.sel_pid = order.first().map(|&i| app.cur.procs[i].pid);
         }
-        clamp_scroll(app, procs.iter().position(|p| Some(p.pid) == app.sel_pid), procs.len());
-        for (vi, p) in procs.iter().skip(app.proc_scroll).take(visible).enumerate() {
+        clamp_scroll(app, order.iter().position(|&i| Some(app.cur.procs[i].pid) == app.sel_pid), order.len());
+        for (vi, &i) in order.iter().skip(app.proc_scroll).take(visible).enumerate() {
+            let p = &app.cur.procs[i];
             let y = rows_y + vi as u16;
             let sel = Some(p.pid) == app.sel_pid;
             let bg = row_bg(app, buf, inner, y, sel);
@@ -1398,7 +1401,7 @@ fn proc_tab(app: &mut App, buf: &mut Buffer, body: Rect) {
             put(buf, x + 1, y, inner.right(), &truncate(&p.cmd, cmd_w), st(t::MUTED));
             app.hits.push((Rect::new(inner.x, y, inner.width, 1), Hit::ProcRow(p.pid)));
         }
-        let sel = procs.iter().find(|p| Some(p.pid) == app.sel_pid).cloned();
+        let sel = order.iter().map(|&i| &app.cur.procs[i]).find(|p| Some(p.pid) == app.sel_pid).cloned();
         proc_detail(app, buf, cols[1], sel);
     }
 }
@@ -1594,7 +1597,7 @@ fn records_tab(app: &mut App, buf: &mut Buffer, body: Rect) {
         let mut x = put(buf, inner.x + 1, y, inner.right(), &format!("{:<16}", md.label), t::sp(t::TEXT));
         let mut rec = app.records.get(md.key).cloned();
         for w in ["30D", "7D", "24H", "1H"] {
-            if let Some((v, ts, ctx)) = app.window_peaks.get(&(md.key.to_string(), w)) {
+            if let Some((v, ts, ctx)) = app.window_peaks.get(&(md.key, w)) {
                 if rec.as_ref().is_none_or(|r| *v > r.value) && *v > 0.0 {
                     rec = Some(crate::store::Record { value: *v, ts: *ts, ctx: ctx.clone() });
                 }
@@ -1611,7 +1614,7 @@ fn records_tab(app: &mut App, buf: &mut Buffer, body: Rect) {
         };
         x = put(buf, x, y, inner.right(), &format!("{:<32}", truncate(&at, 31)), t::bold(t::sp(c)));
         for w in ["30D", "7D", "24H", "1H"] {
-            let v = app.window_peaks.get(&(md.key.to_string(), w)).map(|v| fmt_m(i, v.0)).unwrap_or_else(|| "—".into());
+            let v = app.window_peaks.get(&(md.key, w)).map(|v| fmt_m(i, v.0)).unwrap_or_else(|| "—".into());
             x = put(buf, x, y, inner.right(), &format!("{v:>wcol$}"), t::sp(t::TEXT));
         }
         let tw = inner.right().saturating_sub(x + 3);
@@ -1666,12 +1669,7 @@ fn records_tab(app: &mut App, buf: &mut Buffer, body: Rect) {
     let right = split(cols[1], Direction::Vertical, &[Constraint::Percentage(50), Constraint::Percentage(50)]);
     for (r, title, by_mem) in [(right[0], "HALL OF FAME ▸ MEMORY", true), (right[1], "HALL OF FAME ▸ CPU", false)] {
         let inner = panel(buf, r, title, if by_mem { t::MAGENTA } else { t::CYAN }, &[]);
-        let mut v = app.peaks.clone();
-        if by_mem {
-            v.sort_by(|a, b| b.max_rss.total_cmp(&a.max_rss));
-        } else {
-            v.sort_by(|a, b| b.max_cpu.total_cmp(&a.max_cpu));
-        }
+        let v = if by_mem { &app.peaks_mem } else { &app.peaks_cpu };
         let maxv = v.first().map(|p| if by_mem { p.max_rss } else { p.max_cpu }).unwrap_or(1.0).max(1e-9);
         for (i, p) in v.iter().take(inner.height as usize).enumerate() {
             let y = inner.y + i as u16;

@@ -199,6 +199,26 @@ pub fn filesystems() -> Vec<Fs> {
     out
 }
 
+/// TCP socket count per state, v4 and v6.
+pub fn sockets() -> std::collections::BTreeMap<&'static str, usize> {
+    let mut states = std::collections::BTreeMap::new();
+    for f in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        for l in read(f).lines().skip(1) {
+            let st = l.split_whitespace().nth(3).unwrap_or("");
+            let name = match st {
+                "01" => "ESTABLISHED",
+                "0A" => "LISTEN",
+                "06" => "TIME_WAIT",
+                "08" => "CLOSE_WAIT",
+                "02" | "03" => "SYN",
+                _ => "OTHER",
+            };
+            *states.entry(name).or_default() += 1;
+        }
+    }
+    states
+}
+
 fn psi(kind: &str) -> f64 {
     read(format!("/proc/pressure/{kind}"))
         .lines()

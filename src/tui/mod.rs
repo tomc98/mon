@@ -6,7 +6,7 @@ pub mod views;
 
 use anyhow::Result;
 use app::{App, TABS};
-use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
+use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind, MouseEventKind};
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{cursor, execute};
 use gfx::Gfx;
@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 use theme as t;
 
 const SPLASH: Duration = Duration::from_millis(900);
+/// Redraw cadence with no input: blinks, glitch, toast expiry, splash and the scan spinner.
+const ANIM: Duration = Duration::from_millis(250);
 
 fn restore() {
     let mut out = io::stdout();
@@ -61,36 +63,53 @@ fn main_loop(gfx: Gfx) -> Result<()> {
     let mut app = App::new(gfx);
     let mut next_tick = Instant::now() + Duration::from_millis(500);
     let mut images_shown = false;
+    let mut dirty = true;
+    let mut drawn = Instant::now();
     loop {
         let mut out = io::stdout();
-        out.write_all(b"\x1b[?2026h")?;
-        term.draw(|f| {
-            if app.started.elapsed() < SPLASH {
-                splash(&app, f.buffer_mut());
-                app.img_reqs.clear();
-            } else {
-                views::draw(&mut app, f.buffer_mut());
+        if dirty || drawn.elapsed() >= ANIM {
+            out.write_all(b"\x1b[?2026h")?;
+            term.draw(|f| {
+                if app.started.elapsed() < SPLASH {
+                    splash(&app, f.buffer_mut());
+                    app.img_reqs.clear();
+                } else {
+                    views::draw(&mut app, f.buffer_mut());
+                }
+            })?;
+            let reqs = std::mem::take(&mut app.img_reqs);
+            if app.gfx.kitty {
+                app.gfx.flush(reqs, &mut out)?;
+                images_shown = true;
+            } else if images_shown {
+                app.gfx.clear_all(&mut out)?;
+                images_shown = false;
             }
-        })?;
-        let reqs = std::mem::take(&mut app.img_reqs);
-        if app.gfx.kitty {
-            app.gfx.flush(reqs, &mut out)?;
-            images_shown = true;
-        } else if images_shown {
-            app.gfx.clear_all(&mut out)?;
-            images_shown = false;
+            out.write_all(b"\x1b[?2026l")?;
+            out.flush()?;
+            dirty = false;
+            drawn = Instant::now();
         }
-        out.write_all(b"\x1b[?2026l")?;
-        out.flush()?;
 
         let now = Instant::now();
-        let timeout = next_tick.saturating_duration_since(now).min(Duration::from_millis(250));
+        let mut timeout = next_tick.min(drawn + ANIM).saturating_duration_since(now);
+        if app.busy() {
+            timeout = timeout.min(Duration::from_millis(5));
+        }
         if event::poll(timeout)? {
             loop {
                 match event::read()? {
-                    Event::Key(k) if k.kind != KeyEventKind::Release => app.on_key(k),
-                    Event::Mouse(m) => app.on_mouse(m),
+                    Event::Key(k) if k.kind != KeyEventKind::Release => {
+                        app.on_key(k);
+                        dirty = true;
+                    }
+                    Event::Mouse(m) => {
+                        let hover = app.hover_ts;
+                        app.on_mouse(m);
+                        dirty |= m.kind != MouseEventKind::Moved || app.hover_ts != hover;
+                    }
                     Event::Resize(_, _) => {
+                        dirty = true;
                         term.autoresize()?;
                         term.clear()?;
                         app.gfx.clear_all(&mut out)?;
@@ -113,10 +132,15 @@ fn main_loop(gfx: Gfx) -> Result<()> {
         if Instant::now() >= next_tick {
             app.tick();
             app.update_hover();
+            dirty = true;
             next_tick += Duration::from_secs(1);
             if next_tick < Instant::now() {
                 next_tick = Instant::now() + Duration::from_secs(1);
             }
+        }
+        if app.poll() {
+            app.update_hover();
+            dirty = true;
         }
     }
     Ok(())
@@ -192,6 +216,7 @@ pub fn shot(tab: usize, out: &str, cols: u16, rows: u16) -> Result<()> {
     let mut app = App::new(Gfx::new(true, Some(cell)));
     std::thread::sleep(Duration::from_millis(1000));
     app.tick();
+    app.settle();
     app.started = Instant::now() - Duration::from_secs(10);
     app.set_tab(TABS[tab.clamp(1, 7) - 1].0);
     if let Ok(r) = std::env::var("MON_SHOT_RANGE") {
@@ -266,22 +291,50 @@ pub fn shot(tab: usize, out: &str, cols: u16, rows: u16) -> Result<()> {
     }
     let reqs = std::mem::take(&mut app.img_reqs);
     let mut total_png = 0;
+    let sizes = std::env::var("MON_SHOT_SIZES").is_ok();
     for r in &reqs {
-        let img = app.gfx.render(r);
         let t0 = Instant::now();
-        let sz = gfx::encode(&img).len();
-        if std::env::var("MON_SHOT_SIZES").is_ok() {
-            println!("  {:<10} {}x{}px  {:>7} bytes  encode {:?}", r.key, img.width(), img.height(), sz, t0.elapsed());
+        let base = app.gfx.render(r);
+        let render = t0.elapsed();
+        let scan = matches!(r.img, gfx::Img::Chart(_));
+        let t0 = Instant::now();
+        let sz = gfx::encode(&base, scan).len();
+        if sizes {
+            println!(
+                "  {:<10} {}x{}px  {:>7} bytes  render {:?}  encode {:?}",
+                r.key,
+                base.width(),
+                base.height(),
+                sz,
+                render,
+                t0.elapsed()
+            );
         }
         total_png += sz;
-        pm.draw_pixmap(
-            (r.rect.x as u32 * cw) as i32,
-            (r.rect.y as u32 * ch) as i32,
-            img.as_ref(),
-            &tiny_skia::PixmapPaint::default(),
-            tiny_skia::Transform::identity(),
-            None,
-        );
+        let mut img = base.clone();
+        if scan {
+            chart::scanlines(&mut img);
+        }
+        let mut layers = vec![(r.rect, img)];
+        let t0 = Instant::now();
+        if let Some((rect, strip)) = app.gfx.overlay(r, &base) {
+            let sz = gfx::encode(&strip, false).len();
+            if sizes {
+                let key = format!("{}#cursor", r.key);
+                println!("  {:<10} {}x{}px  {:>7} bytes  render+encode {:?}", key, strip.width(), strip.height(), sz, t0.elapsed());
+            }
+            layers.push((rect, strip));
+        }
+        for (rect, img) in layers {
+            pm.draw_pixmap(
+                (rect.x as u32 * cw) as i32,
+                (rect.y as u32 * ch) as i32,
+                img.as_ref(),
+                &tiny_skia::PixmapPaint::default(),
+                tiny_skia::Transform::identity(),
+                None,
+            );
+        }
     }
     pm.save_png(out)?;
     println!("wrote {out}  ({} images, {} bytes of PNG per full refresh)", reqs.len(), total_png);

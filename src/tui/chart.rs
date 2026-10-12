@@ -16,6 +16,16 @@ pub struct Series {
     pub pts: Vec<Point>,
 }
 
+impl Series {
+    /// The point nearest `ts` within two steps; `pts` are in time order.
+    pub fn near(&self, ts: i64) -> Option<&Point> {
+        let step = self.step.max(1);
+        let a = self.pts.partition_point(|p| p.ts < ts - step * 2);
+        let b = self.pts.partition_point(|p| p.ts <= ts + step * 2);
+        self.pts[a..b.max(a)].iter().min_by_key(|p| (p.ts + step / 2 - ts).abs())
+    }
+}
+
 #[derive(Clone)]
 pub struct Layer {
     pub metric: usize,
@@ -93,7 +103,7 @@ impl ChartSpec {
 
     pub fn key(&self, w: u32, h: u32) -> u64 {
         let mut hs = std::hash::DefaultHasher::new();
-        (self.series.version, self.t0, self.t1, self.cursor, self.ymax.to_bits(), self.ymin.to_bits(), w, h, self.stack)
+        (self.series.version, self.t0, self.t1, self.ymax.to_bits(), self.ymin.to_bits(), w, h, self.stack)
             .hash(&mut hs);
         for l in &self.layers {
             (l.metric, l.color, l.neg).hash(&mut hs);
@@ -148,12 +158,7 @@ impl ChartSpec {
     }
 
     pub fn value_at(&self, ts: i64) -> Option<&Point> {
-        let step = self.series.step.max(1);
-        self.series
-            .pts
-            .iter()
-            .filter(|p| (p.ts - ts).abs() <= step * 2)
-            .min_by_key(|p| (p.ts + step / 2 - ts).abs())
+        self.series.near(ts)
     }
 }
 
@@ -190,7 +195,7 @@ pub fn time_ticks(t0: i64, t1: i64, max_ticks: usize) -> Vec<i64> {
     v
 }
 
-fn scanlines(pm: &mut Pixmap) {
+pub fn scanlines(pm: &mut Pixmap) {
     let w = pm.width() as usize;
     let data = pm.data_mut();
     for (y, row) in data.chunks_mut(w * 4).enumerate() {
@@ -204,21 +209,86 @@ fn scanlines(pm: &mut Pixmap) {
     }
 }
 
+struct Geom {
+    wf: f32,
+    hf: f32,
+    span: f32,
+    base: f32,
+    half: f32,
+    ymin: f64,
+    range: f64,
+    r: f32,
+}
+
+impl Geom {
+    fn new(spec: &ChartSpec, w: u32, h: u32) -> Geom {
+        let (wf, hf) = (w as f32, h as f32);
+        let mirror = spec.layers.iter().any(|l| l.neg);
+        let pad_top = (hf * 0.04).max(2.0);
+        let ymax = spec.ymax.max(1e-9);
+        Geom {
+            wf,
+            hf,
+            span: (spec.t1 - spec.t0).max(1) as f32,
+            base: if mirror { (hf / 2.0).round() } else { hf - 1.0 },
+            half: if mirror { hf / 2.0 - pad_top } else { hf - 1.0 - pad_top },
+            ymin: spec.ymin,
+            range: (ymax - spec.ymin).max(1e-9),
+            r: (hf / 60.0).clamp(2.0, 4.0),
+        }
+    }
+
+    fn ypos(&self, v: f64, neg: bool) -> f32 {
+        let d = ((v - self.ymin) / self.range).clamp(0.0, 1.05) as f32 * self.half;
+        if neg { self.base + d } else { self.base - d }
+    }
+
+    fn cursor_x(&self, spec: &ChartSpec) -> Option<f32> {
+        let x = ((spec.cursor? - spec.t0) as f32 / self.span * self.wf).round() + 0.5;
+        (x >= 0.0 && x <= self.wf).then_some(x)
+    }
+}
+
+/// Per layer, per pixel column: (plotted value, peak); stacked layers are cumulative.
+fn stacked(spec: &ChartSpec, n: usize) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+    let cols = spec.columns(n);
+    let nl = spec.layers.len();
+    let mut vals: Vec<Vec<f64>> = vec![vec![f64::NAN; n]; nl];
+    let mut maxs: Vec<Vec<f64>> = vec![vec![f64::NAN; n]; nl];
+    for c in 0..n {
+        let mut acc = 0.0;
+        for li in 0..nl {
+            let (a, m) = cols[li][c];
+            if spec.stack {
+                if !a.is_nan() {
+                    acc += a;
+                    vals[li][c] = acc;
+                }
+            } else {
+                vals[li][c] = a;
+                maxs[li][c] = m;
+            }
+        }
+    }
+    (vals, maxs)
+}
+
+fn dot(pm: &mut Pixmap, x: f32, y: f32, c: Rgb, r: f32) {
+    for (rr, a) in [(r * 3.2, 0.12), (r * 2.0, 0.3), (r, 1.0)] {
+        if let Some(p) = PathBuilder::from_circle(x, y, rr) {
+            pm.fill_path(&p, &paint(c, a), FillRule::Winding, Transform::identity(), None);
+        }
+    }
+}
+
+/// The chart without the hover cursor and before `scanlines`.
 pub fn render(spec: &ChartSpec, w: u32, h: u32) -> Pixmap {
     let mut pm = Pixmap::new(w.max(2), h.max(2)).unwrap();
     pm.fill(col(t::CHART_BG, 1.0));
-    let (wf, hf) = (w as f32, h as f32);
+    let g = Geom::new(spec, w, h);
+    let (wf, hf, base, half, ymin, range) = (g.wf, g.hf, g.base, g.half, g.ymin, g.range);
     let mirror = spec.layers.iter().any(|l| l.neg);
-    let pad_top = (hf * 0.04).max(2.0);
-    let base = if mirror { (hf / 2.0).round() } else { hf - 1.0 };
-    let half = if mirror { hf / 2.0 - pad_top } else { hf - 1.0 - pad_top };
-    let ymax = spec.ymax.max(1e-9);
-    let ymin = spec.ymin;
-    let range = (ymax - ymin).max(1e-9);
-    let ypos = |v: f64, neg: bool| -> f32 {
-        let d = ((v - ymin) / range).clamp(0.0, 1.05) as f32 * half;
-        if neg { base + d } else { base - d }
-    };
+    let ypos = |v: f64, neg: bool| g.ypos(v, neg);
 
     // Grid
     let grid = paint(t::GRID, 1.0);
@@ -241,7 +311,7 @@ pub fn render(spec: &ChartSpec, w: u32, h: u32) -> Pixmap {
             }
         }
     }
-    let span = (spec.t1 - spec.t0).max(1) as f32;
+    let span = g.span;
     for tk in time_ticks(spec.t0, spec.t1, (w / 110).max(2) as usize) {
         let x = ((tk - spec.t0) as f32 / span * wf).round() + 0.5;
         let mut pb = PathBuilder::new();
@@ -256,27 +326,9 @@ pub fn render(spec: &ChartSpec, w: u32, h: u32) -> Pixmap {
         }
     }
 
-    let cols = spec.columns(w as usize);
     let n = w as usize;
     let nl = spec.layers.len();
-    // Stacked cumulative values
-    let mut vals: Vec<Vec<f64>> = vec![vec![f64::NAN; n]; nl];
-    let mut maxs: Vec<Vec<f64>> = vec![vec![f64::NAN; n]; nl];
-    for c in 0..n {
-        let mut acc = 0.0;
-        for li in 0..nl {
-            let (a, m) = cols[li][c];
-            if spec.stack {
-                if !a.is_nan() {
-                    acc += a;
-                    vals[li][c] = acc;
-                }
-            } else {
-                vals[li][c] = a;
-                maxs[li][c] = m;
-            }
-        }
-    }
+    let (vals, maxs) = stacked(spec, n);
 
     let order: Vec<usize> = if spec.stack { (0..nl).rev().collect() } else { (0..nl).collect() };
     // Peak envelopes (only meaningful when points are aggregates)
@@ -373,48 +425,49 @@ pub fn render(spec: &ChartSpec, w: u32, h: u32) -> Pixmap {
         }
     }
 
-    let dot = |pm: &mut Pixmap, x: f32, y: f32, c: Rgb, r: f32| {
-        for (rr, a) in [(r * 3.2, 0.12), (r * 2.0, 0.3), (r, 1.0)] {
-            if let Some(p) = PathBuilder::from_circle(x, y, rr) {
-                pm.fill_path(&p, &paint(c, a), FillRule::Winding, Transform::identity(), None);
-            }
-        }
-    };
-    let r = (hf / 60.0).clamp(2.0, 4.0);
-
     if spec.live {
         for (li, l) in spec.layers.iter().enumerate() {
             if let Some(c) = (0..n).rev().find(|&c| !vals[li][c].is_nan()) {
                 if c + 8 >= n {
-                    dot(&mut pm, c as f32 + 0.5, ypos(vals[li][c], l.neg), l.color, r);
+                    dot(&mut pm, c as f32 + 0.5, ypos(vals[li][c], l.neg), l.color, g.r);
                 }
             }
         }
     }
-
-    if let Some(cur) = spec.cursor {
-        let x = ((cur - spec.t0) as f32 / span * wf).round() + 0.5;
-        if x >= 0.0 && x <= wf {
-            let mut pb = PathBuilder::new();
-            pb.move_to(x, 0.0);
-            pb.line_to(x, hf);
-            if let Some(p) = pb.finish() {
-                for (wid, a) in [(5.0, 0.12), (1.0, 0.9)] {
-                    let st = Stroke { width: wid, ..Default::default() };
-                    pm.stroke_path(&p, &paint(t::YELLOW, a), &st, Transform::identity(), None);
-                }
-            }
-            let c = (x as usize).min(n.saturating_sub(1));
-            for (li, l) in spec.layers.iter().enumerate() {
-                if !vals[li][c].is_nan() {
-                    dot(&mut pm, x, ypos(vals[li][c], l.neg), l.color.mix(Rgb(255, 255, 255), 0.4), r);
-                }
-            }
-        }
-    }
-
-    scanlines(&mut pm);
     pm
+}
+
+/// Pixel columns `[lo, hi)` the hover cursor can touch, or None when it is off the chart.
+pub fn cursor_px(spec: &ChartSpec, w: u32, h: u32) -> Option<(u32, u32)> {
+    let g = Geom::new(spec, w, h);
+    let x = g.cursor_x(spec)?;
+    let reach = (g.r * 3.2).max(2.5);
+    let lo = (x - reach).floor() as i64 - 2;
+    let hi = (x + reach).ceil() as i64 + 2;
+    Some((lo.clamp(0, w as i64) as u32, hi.clamp(0, w as i64) as u32))
+}
+
+/// Draws the hover cursor onto a copy of `render`'s output (same size), before `scanlines`.
+pub fn draw_cursor(spec: &ChartSpec, pm: &mut Pixmap) {
+    let g = Geom::new(spec, pm.width(), pm.height());
+    let Some(x) = g.cursor_x(spec) else { return };
+    let n = pm.width() as usize;
+    let (vals, _) = stacked(spec, n);
+    let mut pb = PathBuilder::new();
+    pb.move_to(x, 0.0);
+    pb.line_to(x, g.hf);
+    if let Some(p) = pb.finish() {
+        for (wid, a) in [(5.0, 0.12), (1.0, 0.9)] {
+            let st = Stroke { width: wid, ..Default::default() };
+            pm.stroke_path(&p, &paint(t::YELLOW, a), &st, Transform::identity(), None);
+        }
+    }
+    let c = (x as usize).min(n.saturating_sub(1));
+    for (li, l) in spec.layers.iter().enumerate() {
+        if !vals[li][c].is_nan() {
+            dot(pm, x, g.ypos(vals[li][c], l.neg), l.color.mix(Rgb(255, 255, 255), 0.4), g.r);
+        }
+    }
 }
 
 pub fn render_heat(rows: &[Vec<f32>], ncores: usize, w: u32, h: u32) -> Pixmap {
@@ -546,5 +599,103 @@ pub fn render_heat_text(rows: &[Vec<f32>], ncores: usize, buf: &mut Buffer, area
                 .set_fg(top.c())
                 .set_bg(bot.c());
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use super::*;
+    use crate::metrics as m;
+
+    pub fn series(step: i64, n: usize, gaps: bool, agg: bool) -> Arc<Series> {
+        let mut s: u64 = 0x9e3779b97f4a7c15;
+        let mut rnd = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 33) as f64 / (1u64 << 31) as f64
+        };
+        let mut pts = vec![];
+        for i in 0..n {
+            if gaps && (i % 97) > 85 {
+                continue;
+            }
+            let mut v = [0.0; m::N];
+            for (k, x) in v.iter_mut().enumerate() {
+                *x = match METRICS[k].unit {
+                    Unit::Pct => 5.0 + 60.0 * rnd() + 30.0 * ((i as f64 / 40.0).sin().abs()),
+                    Unit::Bytes | Unit::Rate => 1e6 * (1.0 + 50.0 * rnd()),
+                    Unit::Num => 10.0 * rnd(),
+                };
+            }
+            let mut p = Point::from_vals(1_000_000 + i as i64 * step, v, ("a".into(), 1.0), ("b".into(), 2.0));
+            if agg {
+                for k in 0..m::N {
+                    p.max[k] = p.avg[k] * (1.0 + rnd());
+                }
+            }
+            pts.push(p);
+        }
+        Arc::new(Series { version: 1, step, pts })
+    }
+
+    fn spec(layers: Vec<Layer>, stack: bool, series: Arc<Series>, span: i64, cursor: Option<i64>, live: bool) -> ChartSpec {
+        let t1 = series.pts.last().map(|p| p.ts).unwrap_or(1_000_000) + series.step;
+        let mut s = ChartSpec { layers, stack, series, t0: t1 - span, t1, cursor, ymin: 0.0, ymax: 1.0, live };
+        s.auto_ymax(None);
+        s
+    }
+
+    fn l(metric: usize, color: Rgb, neg: bool) -> Layer {
+        Layer { metric, color, neg }
+    }
+
+    /// (name, spec, width px, height px)
+    pub fn charts() -> Vec<(String, ChartSpec, u32, u32)> {
+        let plain = series(1, 700, false, false);
+        let gappy = series(1, 700, true, false);
+        let agg = series(60, 700, false, true);
+        let t1 = 1_000_000 + 700;
+        let mut out = vec![];
+        let cpu = || vec![l(m::CPU, t::CYAN, false)];
+        let stack = || vec![l(m::CPU_USER, t::CYAN, false), l(m::CPU_SYS, t::MAGENTA, false), l(m::CPU_IOWAIT, t::YELLOW, false)];
+        let mirror = || vec![l(m::NET_RX, t::GREEN, false), l(m::NET_TX, t::MAGENTA, true)];
+        let multi = || vec![l(m::DISK_READ, t::CYAN, false), l(m::DISK_WRITE, t::ORANGE, false)];
+        for (name, w, h) in [("big", 920u32, 320u32), ("wide", 1920, 460), ("small", 140, 40), ("odd", 333, 97)] {
+            for (cn, cur) in [
+                ("none", None),
+                ("mid", Some(t1 - 300)),
+                ("left", Some(t1 - 600)),
+                ("left1", Some(t1 - 599)),
+                ("right", Some(t1)),
+                ("right1", Some(t1 - 1)),
+                ("gap", Some(1_000_000 + 188)),
+                ("q", Some(t1 - 451)),
+            ] {
+                out.push((format!("{name}-cpu-{cn}"), spec(cpu(), false, plain.clone(), 600, cur, true), w, h));
+                out.push((format!("{name}-stack-{cn}"), spec(stack(), true, plain.clone(), 600, cur, false), w, h));
+                out.push((format!("{name}-mirror-{cn}"), spec(mirror(), false, gappy.clone(), 600, cur, true), w, h));
+                let acur = cur.map(|c| 1_000_000 + (c - 1_000_000) * 60);
+                out.push((format!("{name}-agg-{cn}"), spec(multi(), false, agg.clone(), 600 * 60, acur, true), w, h));
+            }
+        }
+        out
+    }
+
+    pub fn heats() -> Vec<(String, Vec<Vec<f32>>, usize, u32, u32)> {
+        let mut s: u32 = 7;
+        let mut rows = vec![];
+        for _ in 0..300 {
+            let r: Vec<f32> = (0..64)
+                .map(|_| {
+                    s = s.wrapping_mul(1103515245).wrapping_add(12345);
+                    (s >> 16) as f32 % 101.0
+                })
+                .collect();
+            rows.push(r);
+        }
+        vec![
+            ("heat-big".into(), rows.clone(), 64, 1100, 340),
+            ("heat-small".into(), rows.clone(), 64, 140, 40),
+            ("heat-few".into(), rows.iter().map(|r| r[..4].to_vec()).collect(), 4, 660, 280),
+        ]
     }
 }
