@@ -6,7 +6,9 @@ pub mod views;
 
 use anyhow::Result;
 use app::{App, TABS};
-use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
+use crossterm::event::{
+    self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event, KeyEventKind,
+};
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{cursor, execute};
 use gfx::Gfx;
@@ -23,7 +25,7 @@ const SPLASH: Duration = Duration::from_millis(900);
 fn restore() {
     let mut out = io::stdout();
     let _ = out.write_all(b"\x1b_Ga=d,d=A,q=2\x1b\\");
-    let _ = execute!(out, DisableMouseCapture, LeaveAlternateScreen, cursor::Show);
+    let _ = execute!(out, DisableFocusChange, DisableMouseCapture, LeaveAlternateScreen, cursor::Show);
     let _ = terminal::disable_raw_mode();
 }
 
@@ -40,7 +42,7 @@ pub fn run(gfx_mode: &str, cell: Option<String>) -> Result<()> {
         _ => probe.kitty,
     };
     let mut out = io::stdout();
-    execute!(out, EnterAlternateScreen, EnableMouseCapture, cursor::Hide)?;
+    execute!(out, EnterAlternateScreen, EnableMouseCapture, EnableFocusChange, cursor::Hide)?;
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore();
@@ -61,8 +63,38 @@ fn main_loop(gfx: Gfx) -> Result<()> {
     let mut app = App::new(gfx);
     let mut next_tick = Instant::now() + Duration::from_millis(500);
     let mut images_shown = false;
+    // Draw only while the tab is in front. herdr mirrors every terminal to the viewing machine live, so a
+    // background tab that keeps redrawing still costs bandwidth: over a slow remote link mon alone filled it
+    // and every other tab lagged. Data keeps refreshing (tick) so the first frame on return is current.
+    // Starts focused: a terminal that never reports focus behaves exactly as before.
+    let mut focused = true;
     loop {
         let mut out = io::stdout();
+        if !focused {
+            let timeout = next_tick.saturating_duration_since(Instant::now()).min(Duration::from_millis(250));
+            if event::poll(timeout)? {
+                while event::poll(Duration::ZERO)? {
+                    match event::read()? {
+                        Event::FocusGained => {
+                            focused = true;
+                            term.clear()?;
+                            app.gfx.clear_all(&mut out)?;
+                            images_shown = false;
+                        }
+                        Event::Resize(_, _) => term.autoresize()?,
+                        _ => {}
+                    }
+                    if focused {
+                        break;
+                    }
+                }
+            }
+            if Instant::now() >= next_tick {
+                app.tick();
+                next_tick = Instant::now() + Duration::from_secs(1);
+            }
+            continue;
+        }
         out.write_all(b"\x1b[?2026h")?;
         term.draw(|f| {
             if app.started.elapsed() < SPLASH {
@@ -90,6 +122,8 @@ fn main_loop(gfx: Gfx) -> Result<()> {
                 match event::read()? {
                     Event::Key(k) if k.kind != KeyEventKind::Release => app.on_key(k),
                     Event::Mouse(m) => app.on_mouse(m),
+                    Event::FocusLost => focused = false,
+                    Event::FocusGained => focused = true,
                     Event::Resize(_, _) => {
                         term.autoresize()?;
                         term.clear()?;
